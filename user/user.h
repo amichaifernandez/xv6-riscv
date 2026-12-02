@@ -5,6 +5,7 @@ struct rusage;
 struct pstat;
 
 // system calls
+int rename(const char *, const char *);
 int getpriority(void);
 int setpriority(int);
 int getprocs(struct pstat*);

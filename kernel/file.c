@@ -154,6 +154,8 @@ filewrite(struct file *f, uint64 addr, int n)
     // and 2 blocks of slop for non-aligned writes.
     int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
     int i = 0;
+    if (f->append)
+     acquiresleep(&f->ip->alock); //PA5 EC: before begin_op, held for all chunks 
     while (i < n) {
       int n1 = n - i;
       if (n1 > max)
@@ -161,7 +163,7 @@ filewrite(struct file *f, uint64 addr, int n)
 
       begin_op();
       ilock(f->ip);
-      if  (f->append)
+      if  (f->append && i == 0)
         f->off = f->ip->size;
       if ((r = writei(f->ip, 1, addr + i, f->off, n1)) > 0)
         f->off += r;
@@ -174,6 +176,8 @@ filewrite(struct file *f, uint64 addr, int n)
       }
       i += r;
     }
+    if (f->append)
+      releasesleep(&f->ip->alock);
     ret = (i == n ? n : -1);
   } else {
     panic("filewrite");

@@ -19,6 +19,7 @@ struct inode {
   uint dev;              // Device number
   uint inum;             // Inode number
   int ref;               // Reference count
+  struct sleeplock alock;//PA5 EC: one O_APPEND write at a time 
   struct sleeplock lock; // protects everything below here
   int valid;             // inode has been read from disk?
 

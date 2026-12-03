@@ -14,6 +14,7 @@
 #include "proc.h"
 
 struct devsw devsw[NDEV];
+struct sleeplock renamelock; //serializes rename
 struct {
   struct spinlock lock;
   struct file file[NFILE];
@@ -23,6 +24,7 @@ void
 fileinit(void)
 {
   initlock(&ftable.lock, "ftable");
+  initsleeplock(&renamelock, "rename");
 }
 
 // Allocate a file structure.

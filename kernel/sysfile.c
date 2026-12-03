@@ -530,8 +530,191 @@ sys_pipe(void)
   return 0;
 }
 
+extern struct sleeplock renamelock;
+
+// Checks if directory a is an ancestor of directory b, or b itself
+static int
+isancestor(struct inode *a, struct inode *b)
+{
+  struct inode *p, *next;
+
+  p = idup(b);
+  for (;;) {
+    if (p == a) {
+      iput(p);
+      return 1;
+    }
+    if (p->inum == ROOTINO) {
+      iput(p);
+      return 0;
+    }
+    ilock(p);
+    next = dirlookup(p, "..", 0);
+    iunlockput(p);
+    if (next == 0)
+      return 0;
+    p = next;
+  }
+}
+
 uint64
 sys_rename(void)
 {
-  return -1;
+  char oldpath[MAXPATH], newpath[MAXPATH];
+  char oname[DIRSIZ], nname[DIRSIZ];
+  struct inode *odp = 0, *ndp = 0; // old's and new's parent directories
+  struct inode *ip = 0, *tp = 0;   // source, and target (may be 0)
+  struct inode *ip2, *tp2;         // second lookups, under the locks
+  struct inode *first = 0, *second = 0, *pp;
+  struct dirent de;
+  uint ooff = 0, noff = 0, dotdotoff = 0;
+  int idir = 0, tdir = 0, changed;
+  int r = -1;
+
+  if (argstr(0, oldpath, MAXPATH) < 0 || argstr(1, newpath, MAXPATH) < 0)
+    return -1;
+
+  begin_op(); // single  transaction for everything
+  acquiresleep(&renamelock);
+
+  // find both names, one lock at a time
+  odp = nameiparent(oldpath, oname);
+  ndp = nameiparent(newpath, nname);
+  if (odp == 0 || ndp == 0)
+    goto out;
+  if (namecmp(oname, ".") == 0 || namecmp(oname, "..") == 0 ||
+      namecmp(nname, ".") == 0 || namecmp(nname, "..") == 0)
+    goto out;
+
+  ilock(odp);
+  ip = dirlookup(odp, oname, 0);
+  iunlock(odp);
+  if (ip == 0)
+    goto out; // old doesn't exist
+
+  ilock(ndp);
+  tp = dirlookup(ndp, nname, 0); // may be 0
+  iunlock(ndp);
+  if (tp == ip) { // same name, or two hard links: no-op
+    r = 0;
+    goto out;
+  }
+
+  // checks on types and on the shape of the tree
+  ilock(ip);
+  idir = (ip->type == T_DIR);
+  iunlock(ip);
+  if (tp) {
+    ilock(tp);
+    tdir = (tp->type == T_DIR);
+    iunlock(tp);
+    if (idir != tdir)
+      goto out; // file onto dir, or dir onto file
+  }
+  if (idir && isancestor(ip, ndp))
+    goto out; // moving a directory into its own subtree
+  if (tdir && isancestor(tp, odp))
+    goto out; // target is an ancestor of old, so it isn't empty
+
+  // choose the order for the two parents: ancestor first
+  first = odp;
+  second = 0;
+  if (odp != ndp) {
+    if (isancestor(ndp, odp)) {
+      first = ndp;
+      second = odp;
+    } else {
+      second = ndp;
+    }
+  }
+
+  // lock parents, then children, and look again
+  ilock(first);
+  if (second)
+    ilock(second);
+
+  if (odp->nlink == 0 || ndp->nlink == 0)
+    goto unlock_parents; // a parent was deleted meanwhile
+
+  ip2 = dirlookup(odp, oname, &ooff);
+  tp2 = dirlookup(ndp, nname, &noff);
+  changed = (ip2 != ip || tp2 != tp);
+  if (ip2)
+    iput(ip2);
+  if (tp2)
+    iput(tp2);
+  if (changed)
+    goto unlock_parents; // raced with unlink/create: fail, nothing changed
+
+  ilock(ip);
+  if (tp)
+    ilock(tp);
+  if (tdir && !isdirempty(tp))
+    goto unlock_all; // can only replace an empty directory
+
+  // modify since every check has passed 
+  if (tp == 0) {
+    if (dirlink(ndp, nname, ip->inum) < 0) // add "new" first
+      goto unlock_all; // out of disk space; nothing changed
+  } else {
+    // overwrite the target entry in place: "new" now names ip
+    if (readi(ndp, 0, (uint64)&de, noff, sizeof(de)) != sizeof(de))
+      panic("rename: readi");
+    de.inum = ip->inum;
+    if (writei(ndp, 0, (uint64)&de, noff, sizeof(de)) != sizeof(de))
+      panic("rename: writei");
+  }
+
+  memset(&de, 0, sizeof(de)); // remove the entry "old"
+  if (writei(odp, 0, (uint64)&de, ooff, sizeof(de)) != sizeof(de))
+    panic("rename: writei");
+
+  if (idir && odp != ndp) {
+    // the moved directory's ".." now points to its new parent
+    if ((pp = dirlookup(ip, "..", &dotdotoff)) == 0)
+      panic("rename: no ..");
+    iput(pp);
+    if (readi(ip, 0, (uint64)&de, dotdotoff, sizeof(de)) != sizeof(de))
+      panic("rename: readi ..");
+    de.inum = ndp->inum;
+    if (writei(ip, 0, (uint64)&de, dotdotoff, sizeof(de)) != sizeof(de))
+      panic("rename: writei ..");
+    odp->nlink--; // old parent lost a subdirectory
+    iupdate(odp);
+    ndp->nlink++; // new parent gained one
+    iupdate(ndp);
+  }
+
+  if (tp) {
+    if (tdir) {
+      ndp->nlink--; // the replaced directory's ".." is gone
+      iupdate(ndp);
+    }
+    tp->nlink--; // replaced inode loses one link
+    iupdate(tp);
+  }
+  // ip->nlink is unchanged: one name removed, one added
+  r = 0;
+
+unlock_all:
+  if (tp)
+    iunlock(tp);
+  iunlock(ip);
+unlock_parents:
+  if (second)
+    iunlock(second);
+  iunlock(first);
+out:
+  // iput may free tp here, inside the same transaction
+  if (tp)
+    iput(tp);
+  if (ip)
+    iput(ip);
+  if (odp)
+    iput(odp);
+  if (ndp)
+    iput(ndp);
+  releasesleep(&renamelock);
+  end_op(); // commit: all writes reach the disk together, or none
+  return r;
 }
